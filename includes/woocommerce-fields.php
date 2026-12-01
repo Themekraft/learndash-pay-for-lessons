@@ -287,11 +287,185 @@ function learndash_pfl_render_lesson_alert( $body_html ) {
 		. '</div></div>';
 }
 
+/**
+ * The paid lesson that decides who can read a lesson, topic or quiz.
+ *
+ * @param int|WP_Post $post Lesson, topic or quiz.
+ *
+ * @return int The paid lesson ID: the lesson itself, or the lesson a topic or quiz belongs to. 0 when it is not paid.
+ */
+function learndash_pfl_get_paid_lesson_id( $post ) {
+	$post = get_post( $post );
+	if ( ! $post || ! in_array( $post->post_type, array( 'sfwd-lessons', 'sfwd-topic', 'sfwd-quiz' ), true ) ) {
+		return 0;
+	}
+
+	$lesson_id = $post->ID;
+	// A quiz can sit under a topic, so walk up to the lesson.
+	for ( $level = 0; $level < 2 && 'sfwd-lessons' !== get_post_type( $lesson_id ); $level++ ) {
+		$lesson_id = function_exists( 'learndash_get_lesson_id' ) ? absint( learndash_get_lesson_id( $lesson_id ) ) : 0;
+		if ( empty( $lesson_id ) ) {
+			return 0;
+		}
+	}
+
+	if ( 'sfwd-lessons' !== get_post_type( $lesson_id ) || '1' !== (string) get_post_meta( $lesson_id, '_ld_lesson_active', true ) ) {
+		return 0;
+	}
+
+	return (int) $lesson_id;
+}
+
+/**
+ * Whether a user can read a paid lesson and the topics and quizzes under it.
+ *
+ * @param int $lesson_id Paid lesson ID.
+ * @param int $user_id   Optional. Defaults to the current user.
+ *
+ * @return bool
+ */
+function learndash_pfl_user_has_lesson_access( $lesson_id, $user_id = 0 ) {
+	$user_id = $user_id ? (int) $user_id : get_current_user_id();
+	if ( empty( $user_id ) ) {
+		return false;
+	}
+
+	if ( user_can( $user_id, 'edit_post', $lesson_id ) ) {
+		return true;
+	}
+
+	$access_meta = maybe_unserialize( get_post_meta( $lesson_id, 'access_user_id', true ) );
+
+	return is_array( $access_meta ) && in_array( $user_id, array_map( 'intval', $access_meta ), true );
+}
+
+/**
+ * The message shown instead of a paid lesson, or a topic or quiz under it, to someone who has not bought it.
+ *
+ * @param int $lesson_id Paid lesson ID.
+ *
+ * @return string
+ */
+function learndash_pfl_locked_lesson_message( $lesson_id ) {
+	$product_ids = maybe_unserialize( get_post_meta( $lesson_id, 'product_ids', true ) );
+	if ( ! is_array( $product_ids ) ) {
+		$product_ids = array();
+	}
+
+	if ( ! is_user_logged_in() && ! first_lesson_fn( $lesson_id ) ) {
+		return learndash_pfl_render_lesson_alert(
+			esc_html__( 'Please', 'learndash-pfl' ) . ' '
+			. '<a href="' . esc_url( home_url( '/login/' ) ) . '" target="_blank">'
+			. esc_html__( 'login', 'learndash-pfl' )
+			. '</a> '
+			. esc_html__( 'first to access this content.', 'learndash-pfl' )
+		);
+	}
+
+	if ( empty( $product_ids ) ) {
+		return learndash_pfl_render_lesson_alert( esc_html__( 'This is paid content. Please contact the administrator about purchasing this product.', 'learndash-pfl' ) );
+	}
+
+	if ( count( $product_ids ) === 1 || ! is_user_logged_in() ) {
+		return learndash_pfl_render_lesson_alert(
+			esc_html__( 'Please buy this lesson', 'learndash-pfl' )
+			. ' <a href="' . esc_url( get_permalink( (int) reset( $product_ids ) ) ) . '" target="_blank">'
+			. esc_html__( 'Buy Now', 'learndash-pfl' )
+			. '</a>'
+		);
+	}
+
+	$products_html = '';
+	foreach ( $product_ids as $product_lesson_id ) {
+		$pid            = (int) $product_lesson_id;
+		$products_html .= ' <a href="' . esc_url( get_permalink( $pid ) ) . '" target="_blank">' . esc_html( get_the_title( $pid ) ) . '</a> &nbsp;';
+	}
+
+	return learndash_pfl_render_lesson_alert(
+		esc_html__( 'To buy this lesson, purchase any of the following products.', 'learndash-pfl' )
+		. ' &nbsp;' . $products_html
+	);
+}
+
+/**
+ * Content of a paid lesson, topic or quiz anywhere other than the lesson page: topic and quiz pages, the REST API, feeds,
+ * excerpts and lists.
+ *
+ * @param string $content Content.
+ *
+ * @return string
+ */
+function learndash_pfl_gate_step_content( $content ) {
+	$lesson_id = learndash_pfl_get_paid_lesson_id( get_post() );
+	if ( empty( $lesson_id ) || learndash_pfl_user_has_lesson_access( $lesson_id ) ) {
+		return $content;
+	}
+
+	return learndash_pfl_locked_lesson_message( $lesson_id );
+}
+
+/**
+ * The LearnDash lesson, topic and quiz templates (materials, video, quiz questions) of a paid lesson.
+ *
+ * @param string  $content Template output.
+ * @param WP_Post $post    Lesson, topic or quiz.
+ *
+ * @return string
+ */
+function learndash_pfl_gate_learndash_content( $content, $post = null ) {
+	$lesson_id = learndash_pfl_get_paid_lesson_id( $post );
+	if ( empty( $lesson_id ) || learndash_pfl_user_has_lesson_access( $lesson_id ) ) {
+		return $content;
+	}
+
+	return learndash_pfl_locked_lesson_message( $lesson_id );
+}
+add_filter( 'learndash_content', 'learndash_pfl_gate_learndash_content', 10, 2 );
+
+/**
+ * Lessons, topics and quizzes in the REST API (LearnDash and WordPress routes).
+ *
+ * @param WP_REST_Response $response Response.
+ * @param WP_Post          $post     Lesson, topic or quiz.
+ *
+ * @return WP_REST_Response
+ */
+function learndash_pfl_gate_rest_response( $response, $post ) {
+	$lesson_id = learndash_pfl_get_paid_lesson_id( $post );
+	if ( empty( $lesson_id ) || learndash_pfl_user_has_lesson_access( $lesson_id ) || ! $response instanceof WP_REST_Response ) {
+		return $response;
+	}
+
+	$data = $response->get_data();
+	foreach ( array( 'content', 'excerpt', 'materials' ) as $field ) {
+		if ( isset( $data[ $field ] ) && is_array( $data[ $field ] ) ) {
+			foreach ( array( 'rendered', 'raw' ) as $key ) {
+				if ( isset( $data[ $field ][ $key ] ) ) {
+					$data[ $field ][ $key ] = '';
+				}
+			}
+		}
+	}
+	if ( isset( $data['content']['rendered'] ) ) {
+		$data['content']['rendered'] = learndash_pfl_locked_lesson_message( $lesson_id );
+	}
+	if ( isset( $data['video_url'] ) ) {
+		$data['video_url'] = '';
+	}
+	$response->set_data( $data );
+
+	return $response;
+}
+foreach ( array( 'sfwd-lessons', 'sfwd-topic', 'sfwd-quiz' ) as $learndash_pfl_post_type ) {
+	add_filter( "rest_prepare_{$learndash_pfl_post_type}", 'learndash_pfl_gate_rest_response', 30, 2 );
+}
+unset( $learndash_pfl_post_type );
+
 function lesson__add_to_content( $content ) {
 	global $post;
 
 	if ( ! is_single() || ! isset( $post->post_type ) || 'sfwd-lessons' !== $post->post_type ) {
-		return $content;
+		return learndash_pfl_gate_step_content( $content );
 	}
 
 	$item_id          = get_the_ID();
